@@ -55,6 +55,11 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
   final TextEditingController _phoneController = TextEditingController();
   final TextEditingController _siteNameController = TextEditingController();
 
+  // Persistent FocusNodes prevent RawAutocomplete from losing focus & locking backspace on rebuilds
+  final FocusNode _employeeIdFocus = FocusNode();
+  final FocusNode _phoneFocus = FocusNode();
+  final FocusNode _siteNameFocus = FocusNode();
+
   List<String> _savedEmpIds = [];
   List<String> _savedPhones = [];
   List<String> _savedSites = [];
@@ -70,7 +75,8 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
 
   Timer? _clockTimer;
   int _serverOffsetMs = 0;
-  String _liveClockText = '--:--:-- --';
+  // Isolated clock notifier so 1-second ticks do NOT rebuild TextFields
+  final ValueNotifier<String> _liveClockNotifier = ValueNotifier<String>('--:--:-- --');
 
   final List<dynamic> _recentLogs = [];
 
@@ -592,9 +598,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
         final int t1 = DateTime.now().millisecondsSinceEpoch;
         final int rttHalf = ((t1 - t0) / 2).round();
         if (data['epoch_ms'] != null) {
-          setState(() {
-            _serverOffsetMs = (data['epoch_ms'] as int) + rttHalf - t1;
-          });
+          _serverOffsetMs = (data['epoch_ms'] as int) + rttHalf - t1;
           _updateClockDisplay();
         }
       }
@@ -616,13 +620,11 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
     final String period = manilaNow.hour >= 12 ? 'PM' : 'AM';
 
     if (mounted) {
-      setState(() {
-        _liveClockText = '$hh:$mm:$ss $period';
-      });
+      _liveClockNotifier.value = '$hh:$mm:$ss $period';
     }
   }
 
-  Future _fetchCurrentLocation() async {
+  Future> _fetchCurrentLocation() async {
     try {
       bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) {
@@ -744,6 +746,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
   }
 
   Future<void> _captureSelfie() async {
+    FocusScope.of(context).unfocus();
     try {
       final bool isMobileDevice = defaultTargetPlatform == TargetPlatform.android ||
           defaultTargetPlatform == TargetPlatform.iOS;
@@ -791,6 +794,8 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
   }
 
   Future<void> _submitAttendance(String actionType) async {
+    FocusScope.of(context).unfocus();
+
     final String empId = _employeeIdController.text.trim();
     final String phone = _phoneController.text.trim();
     final String site = _siteNameController.text.trim();
@@ -898,6 +903,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
 
   /// Prompts to quit the application cleanly without resetting any input fields
   void _confirmPowerExit() {
+    FocusScope.of(context).unfocus();
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
@@ -965,9 +971,13 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
   void dispose() {
     _clockTimer?.cancel();
     _statusDismissTimer?.cancel();
+    _liveClockNotifier.dispose();
     _employeeIdController.dispose();
     _phoneController.dispose();
     _siteNameController.dispose();
+    _employeeIdFocus.dispose();
+    _phoneFocus.dispose();
+    _siteNameFocus.dispose();
     super.dispose();
   }
 
@@ -984,15 +994,17 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
 
   Widget _buildAutocompleteField({
     required TextEditingController controller,
+    required FocusNode focusNode,
     required List<String> suggestions,
     String? labelText,
     required String hintText,
     required IconData icon,
     TextInputType keyboardType = TextInputType.text,
+    TextInputAction textInputAction = TextInputAction.next,
   }) {
     return RawAutocomplete<String>(
       textEditingController: controller,
-      focusNode: FocusNode(),
+      focusNode: focusNode,
       optionsBuilder: (TextEditingValue textEditingValue) {
         if (suggestions.isEmpty) return const Iterable<String>.empty();
         final query = textEditingValue.text.trim().toLowerCase();
@@ -1002,10 +1014,11 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
         return suggestions.where((option) => option.toLowerCase().contains(query));
       },
       onSelected: (String selection) {
-        controller.text = selection;
-        controller.selection = TextSelection.fromPosition(
-          TextPosition(offset: selection.length),
+        controller.value = TextEditingValue(
+          text: selection,
+          selection: TextSelection.collapsed(offset: selection.length),
         );
+        focusNode.unfocus();
       },
       fieldViewBuilder: (
         BuildContext context,
@@ -1017,6 +1030,11 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
           controller: fieldController,
           focusNode: fieldFocusNode,
           keyboardType: keyboardType,
+          textInputAction: textInputAction,
+          // Prevents Android IME and iOS Safari predictive text from locking Backspace
+          autocorrect: false,
+          enableSuggestions: false,
+          enableIMEPersonalizedLearning: false,
           style: const TextStyle(color: Colors.white, fontSize: 14),
           decoration: InputDecoration(
             labelText: labelText,
@@ -1118,511 +1136,523 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFF090D16),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 20.0, vertical: 16.0),
-          child: Center(
-            child: Container(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF131B2E),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: const Color(0xFF1E293B)),
-                    ),
-                    child: Column(
-                      children: [
-                        Row(
-                          children: [
-                            Container(
-                              width: 46,
-                              height: 46,
-                              padding: const EdgeInsets.all(4),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Image.asset(
-                                'assets/svti_logo.png',
-                                fit: BoxFit.contain,
-                                errorBuilder: (context, error, stackTrace) => const Icon(
-                                  Icons.business_rounded,
-                                  color: Color(0xFF2563EB),
-                                  size: 26,
+    return GestureDetector(
+      onTap: () => FocusScope.of(context).unfocus(),
+      child: Scaffold(
+        backgroundColor: const Color(0xFF090D16),
+        body: SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 20.0, vertical: 16.0),
+            child: Center(
+              child: Container(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF131B2E),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0xFF1E293B)),
+                      ),
+                      child: Column(
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                width: 46,
+                                height: 46,
+                                padding: const EdgeInsets.all(4),
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Image.asset(
+                                  'assets/svti_logo.png',
+                                  fit: BoxFit.contain,
+                                  errorBuilder: (context, error, stackTrace) => const Icon(
+                                    Icons.business_rounded,
+                                    color: Color(0xFF2563EB),
+                                    size: 26,
+                                  ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const Text(
-                                    'SVTI Mobile',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 17,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  const Text(
-                                    'Employee Field Attendance',
-                                    style: TextStyle(
-                                      color: Color(0xFF94A3B8),
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    _liveClockText,
-                                    style: const TextStyle(
-                                      color: Color(0xFF38BDF8),
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
-                                      fontFamily: 'monospace',
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            IconButton(
-                              tooltip: 'Quit Application',
-                              icon: const Icon(Icons.power_settings_new, color: Color(0xFFDC2626), size: 24),
-                              onPressed: _confirmPowerExit,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Container(
-                          height: 26,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF0F172A),
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: const Color(0xFF1E293B)),
-                          ),
-                          child: const _ScrollingMarqueeText(
-                            text: 'Spirituality, Efficiency, Responsiveness, Viability, and Excellence',
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 16),
-
-                  Container(
-                    padding: const EdgeInsets.all(16.0),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF131B2E),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: const Color(0xFF1E293B)),
-                    ),
-                    child: Column(
-                      children: [
-                        _buildAutocompleteField(
-                          controller: _employeeIdController,
-                          suggestions: _savedEmpIds,
-                          hintText: 'Full Name / ID *',
-                          icon: Icons.person_outline,
-                        ),
-                        const SizedBox(height: 12),
-                        _buildAutocompleteField(
-                          controller: _phoneController,
-                          suggestions: _savedPhones,
-                          hintText: 'Phone Number *',
-                          icon: Icons.smartphone,
-                          keyboardType: TextInputType.phone,
-                        ),
-                        const SizedBox(height: 12),
-                        _buildAutocompleteField(
-                          controller: _siteNameController,
-                          suggestions: _savedSites,
-                          labelText: 'Site Location *',
-                          hintText: 'Site Location *',
-                          icon: Icons.location_on_outlined,
-                        ),
-                        const SizedBox(height: 14),
-
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF182238),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Row(
-                            children: [
+                              const SizedBox(width: 12),
                               Expanded(
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: const [
-                                    Text(
-                                      'Mark as Overtime',
+                                  children: [
+                                    const Text(
+                                      'SVTI Mobile',
                                       style: TextStyle(
                                         color: Colors.white,
+                                        fontSize: 17,
                                         fontWeight: FontWeight.bold,
-                                        fontSize: 13,
                                       ),
                                     ),
-                                    SizedBox(height: 2),
-                                    Text(
-                                      'Toggle on if logging overtime hours',
+                                    const Text(
+                                      'Employee Field Attendance',
                                       style: TextStyle(
                                         color: Color(0xFF94A3B8),
                                         fontSize: 11,
+                                        fontWeight: FontWeight.w500,
                                       ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    ValueListenableBuilder<String>(
+                                      valueListenable: _liveClockNotifier,
+                                      builder: (context, clockText, _) {
+                                        return Text(
+                                          clockText,
+                                          style: const TextStyle(
+                                            color: Color(0xFF38BDF8),
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                            fontFamily: 'monospace',
+                                          ),
+                                        );
+                                      },
                                     ),
                                   ],
                                 ),
                               ),
-                              Checkbox(
-                                value: _isOvertime,
-                                activeColor: const Color(0xFF2563EB),
-                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-                                side: const BorderSide(color: Color(0xFF475569)),
-                                onChanged: (val) => setState(() => _isOvertime = val ?? false),
+                              IconButton(
+                                tooltip: 'Quit Application',
+                                icon: const Icon(Icons.power_settings_new, color: Color(0xFFDC2626), size: 24),
+                                onPressed: _confirmPowerExit,
                               ),
                             ],
                           ),
-                        ),
-                      ],
+                          const SizedBox(height: 10),
+                          Container(
+                            height: 26,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF0F172A),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: const Color(0xFF1E293B)),
+                            ),
+                            child: const _ScrollingMarqueeText(
+                              text: 'Spirituality, Efficiency, Responsiveness, Viability, and Excellence',
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
 
-                  const SizedBox(height: 16),
+                    const SizedBox(height: 16),
 
-                  InkWell(
-                    onTap: _isLoading ? null : _captureSelfie,
-                    borderRadius: BorderRadius.circular(12),
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
+                    Container(
+                      padding: const EdgeInsets.all(16.0),
                       decoration: BoxDecoration(
                         color: const Color(0xFF131B2E),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: _imageBytes == null ? const Color(0xFFE11D48) : const Color(0xFF2563EB),
-                          width: 1.5,
-                        ),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0xFF1E293B)),
                       ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
+                      child: Column(
                         children: [
-                          Icon(
-                            Icons.camera_alt_outlined,
-                            color: _imageBytes == null ? const Color(0xFFF43F5E) : const Color(0xFF38BDF8),
-                            size: 18,
+                          _buildAutocompleteField(
+                            controller: _employeeIdController,
+                            focusNode: _employeeIdFocus,
+                            suggestions: _savedEmpIds,
+                            hintText: 'Full Name / ID *',
+                            icon: Icons.person_outline,
                           ),
-                          const SizedBox(width: 8),
-                          Text(
-                            _imageBytes == null ? 'Take Selfie Verification *' : 'Selfie Verified ✓',
-                            style: TextStyle(
-                              color: _imageBytes == null ? const Color(0xFFF43F5E) : const Color(0xFF38BDF8),
-                              fontWeight: FontWeight.bold,
-                              fontSize: 14,
-                            ),
+                          const SizedBox(height: 12),
+                          _buildAutocompleteField(
+                            controller: _phoneController,
+                            focusNode: _phoneFocus,
+                            suggestions: _savedPhones,
+                            hintText: 'Phone Number *',
+                            icon: Icons.smartphone,
+                            keyboardType: TextInputType.phone,
                           ),
-                        ],
-                      ),
-                    ),
-                  ),
-
-                  if (_imageBytes != null) ...[
-                    const SizedBox(height: 12),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: Image.memory(
-                        _imageBytes!,
-                        height: 160,
-                        width: double.infinity,
-                        fit: BoxFit.cover,
-                      ),
-                    ),
-                  ],
-
-                  const SizedBox(height: 16),
-
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Material(
-                          color: Colors.transparent,
-                          child: InkWell(
-                            onTap: _isLoading ? null : () => _submitAttendance('Time In'),
-                            borderRadius: BorderRadius.circular(12),
-                            child: Container(
-                              height: 48,
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF2563EB),
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  if (_isLoading && _activeAction == 'Time In') ...[
-                                    const SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        color: Colors.white,
-                                        strokeWidth: 2,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                  ] else ...[
-                                    const Icon(Icons.arrow_forward_rounded, color: Colors.white, size: 18),
-                                    const SizedBox(width: 6),
-                                  ],
-                                  const Text(
-                                    'TIME IN',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 13,
-                                      letterSpacing: 0.5,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
+                          const SizedBox(height: 12),
+                          _buildAutocompleteField(
+                            controller: _siteNameController,
+                            focusNode: _siteNameFocus,
+                            suggestions: _savedSites,
+                            labelText: 'Site Location *',
+                            hintText: 'Site Location *',
+                            icon: Icons.location_on_outlined,
+                            textInputAction: TextInputAction.done,
                           ),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Material(
-                          color: Colors.transparent,
-                          child: InkWell(
-                            onTap: _isLoading ? null : () => _submitAttendance('Time Out'),
-                            borderRadius: BorderRadius.circular(12),
-                            child: Container(
-                              height: 48,
-                              decoration: BoxDecoration(
-                                color: const Color(0xFFDC2626),
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  if (_isLoading && _activeAction == 'Time Out') ...[
-                                    const SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        color: Colors.white,
-                                        strokeWidth: 2,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                  ] else ...[
-                                    const Icon(Icons.logout_rounded, color: Colors.white, size: 18),
-                                    const SizedBox(width: 6),
-                                  ],
-                                  const Text(
-                                    'TIME OUT',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 13,
-                                      letterSpacing: 0.5,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+                          const SizedBox(height: 14),
 
-                  if (_statusMessage != null) ...[
-                    const SizedBox(height: 16),
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 300),
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                      decoration: BoxDecoration(
-                        color: _isLoading
-                            ? const Color(0xFF1E293B)
-                            : (_isSuccess ? const Color(0xFF064E3B) : const Color(0xFF450A0A)),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: _isLoading
-                              ? const Color(0xFF3B82F6)
-                              : (_isSuccess ? const Color(0xFF059669) : const Color(0xFFDC2626)),
-                          width: 1.2,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          if (_isLoading)
-                            const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(
-                                color: Color(0xFF38BDF8),
-                                strokeWidth: 2,
-                              ),
-                            )
-                          else
-                            Icon(
-                              _isSuccess ? Icons.check_circle_rounded : Icons.error_outline_rounded,
-                              color: _isSuccess ? const Color(0xFF34D399) : const Color(0xFFF87171),
-                              size: 20,
-                            ),
-                          const SizedBox(width: 10),
-                          Flexible(
-                            child: Text(
-                              _statusMessage!,
-                              style: TextStyle(
-                                color: _isLoading
-                                    ? const Color(0xFF38BDF8)
-                                    : (_isSuccess ? const Color(0xFF34D399) : const Color(0xFFF87171)),
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                              ),
-                              textAlign: TextAlign.center,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-
-                  if (_recentLogs.isNotEmpty) ...[
-                    const SizedBox(height: 24),
-                    Row(
-                      children: const [
-                        Icon(Icons.history_rounded, color: Color(0xFF38BDF8), size: 18),
-                        SizedBox(width: 8),
-                        Text(
-                          'Recent On-Screen Activity Logs',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 15,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    ListView.separated(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      itemCount: _recentLogs.length,
-                      separatorBuilder: (context, index) => const SizedBox(height: 10),
-                      itemBuilder: (context, index) {
-                        final log = _recentLogs[index];
-                        final bool isTimeIn = log['action_type'] == 'Time In';
-                        final Uint8List? photoBytes = log['photo_bytes'];
-                        final String actualAddress = (log['actual_address'] ?? '').toString();
-
-                        return InkWell(
-                          onTap: () => _showValidLogReceiptPopup(log),
-                          borderRadius: BorderRadius.circular(14),
-                          child: Container(
-                            padding: const EdgeInsets.all(14),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                             decoration: BoxDecoration(
-                              color: const Color(0xFF131B2E),
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(
-                                color: isTimeIn ? const Color(0xFF2563EB) : const Color(0xFFDC2626),
-                                width: 1,
-                              ),
+                              color: const Color(0xFF182238),
+                              borderRadius: BorderRadius.circular(12),
                             ),
                             child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                if (photoBytes != null)
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(8),
-                                    child: Image.memory(
-                                      photoBytes,
-                                      width: 54,
-                                      height: 54,
-                                      fit: BoxFit.cover,
-                                    ),
-                                  )
-                                else
-                                  Container(
-                                    width: 54,
-                                    height: 54,
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFF182238),
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                    child: const Icon(Icons.person, color: Color(0xFF94A3B8)),
-                                  ),
-                                const SizedBox(width: 12),
                                 Expanded(
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Row(
-                                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                        children: [
-                                          Expanded(
-                                            child: Text(
-                                              log['employee_id'] ?? '',
-                                              style: const TextStyle(
-                                                color: Colors.white,
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 14,
-                                              ),
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                          ),
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                            decoration: BoxDecoration(
-                                              color: isTimeIn
-                                                  ? const Color(0xFF2563EB).withOpacity(0.2)
-                                                  : const Color(0xFFDC2626).withOpacity(0.2),
-                                              borderRadius: BorderRadius.circular(6),
-                                            ),
-                                            child: Text(
-                                              (log['action_type'] ?? '').toString().toUpperCase(),
-                                              style: TextStyle(
-                                                color: isTimeIn
-                                                    ? const Color(0xFF60A5FA)
-                                                    : const Color(0xFFF87171),
-                                                fontSize: 10,
-                                                fontWeight: FontWeight.bold,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                      const SizedBox(height: 4),
+                                    children: const [
                                       Text(
-                                        '📍 ${actualAddress.isNotEmpty ? actualAddress : log['site_name']} • ${log['is_overtime'] == true ? 'OVERTIME' : 'REGULAR'}',
-                                        style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
+                                        'Mark as Overtime',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 13,
+                                        ),
                                       ),
-                                      const SizedBox(height: 2),
+                                      SizedBox(height: 2),
                                       Text(
-                                        _formatTimestamp(log['timestamp'] as DateTime),
-                                        style: const TextStyle(color: Color(0xFF64748B), fontSize: 11),
+                                        'Toggle on if logging overtime hours',
+                                        style: TextStyle(
+                                          color: Color(0xFF94A3B8),
+                                          fontSize: 11,
+                                        ),
                                       ),
                                     ],
                                   ),
                                 ),
+                                Checkbox(
+                                  value: _isOvertime,
+                                  activeColor: const Color(0xFF2563EB),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                                  side: const BorderSide(color: Color(0xFF475569)),
+                                  onChanged: (val) => setState(() => _isOvertime = val ?? false),
+                                ),
                               ],
                             ),
                           ),
-                        );
-                      },
+                        ],
+                      ),
                     ),
+
+                    const SizedBox(height: 16),
+
+                    InkWell(
+                      onTap: _isLoading ? null : _captureSelfie,
+                      borderRadius: BorderRadius.circular(12),
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF131B2E),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: _imageBytes == null ? const Color(0xFFE11D48) : const Color(0xFF2563EB),
+                            width: 1.5,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.camera_alt_outlined,
+                              color: _imageBytes == null ? const Color(0xFFF43F5E) : const Color(0xFF38BDF8),
+                              size: 18,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              _imageBytes == null ? 'Take Selfie Verification *' : 'Selfie Verified ✓',
+                              style: TextStyle(
+                                color: _imageBytes == null ? const Color(0xFFF43F5E) : const Color(0xFF38BDF8),
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+
+                    if (_imageBytes != null) ...[
+                      const SizedBox(height: 12),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: Image.memory(
+                          _imageBytes!,
+                          height: 160,
+                          width: double.infinity,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                    ],
+
+                    const SizedBox(height: 16),
+
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Material(
+                            color: Colors.transparent,
+                            child: InkWell(
+                              onTap: _isLoading ? null : () => _submitAttendance('Time In'),
+                              borderRadius: BorderRadius.circular(12),
+                              child: Container(
+                                height: 48,
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF2563EB),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    if (_isLoading && _activeAction == 'Time In') ...[
+                                      const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          color: Colors.white,
+                                          strokeWidth: 2,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                    ] else ...[
+                                      const Icon(Icons.arrow_forward_rounded, color: Colors.white, size: 18),
+                                      const SizedBox(width: 6),
+                                    ],
+                                    const Text(
+                                      'TIME IN',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 13,
+                                        letterSpacing: 0.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Material(
+                            color: Colors.transparent,
+                            child: InkWell(
+                              onTap: _isLoading ? null : () => _submitAttendance('Time Out'),
+                              borderRadius: BorderRadius.circular(12),
+                              child: Container(
+                                height: 48,
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFDC2626),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    if (_isLoading && _activeAction == 'Time Out') ...[
+                                      const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          color: Colors.white,
+                                          strokeWidth: 2,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                    ] else ...[
+                                      const Icon(Icons.logout_rounded, color: Colors.white, size: 18),
+                                      const SizedBox(width: 6),
+                                    ],
+                                    const Text(
+                                      'TIME OUT',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 13,
+                                        letterSpacing: 0.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+
+                    if (_statusMessage != null) ...[
+                      const SizedBox(height: 16),
+                      AnimatedContainer(
+                        duration: const Duration(milliseconds: 300),
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: _isLoading
+                              ? const Color(0xFF1E293B)
+                              : (_isSuccess ? const Color(0xFF064E3B) : const Color(0xFF450A0A)),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: _isLoading
+                                ? const Color(0xFF3B82F6)
+                                : (_isSuccess ? const Color(0xFF059669) : const Color(0xFFDC2626)),
+                            width: 1.2,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            if (_isLoading)
+                              const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  color: Color(0xFF38BDF8),
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            else
+                              Icon(
+                                _isSuccess ? Icons.check_circle_rounded : Icons.error_outline_rounded,
+                                color: _isSuccess ? const Color(0xFF34D399) : const Color(0xFFF87171),
+                                size: 20,
+                              ),
+                            const SizedBox(width: 10),
+                            Flexible(
+                              child: Text(
+                                _statusMessage!,
+                                style: TextStyle(
+                                  color: _isLoading
+                                      ? const Color(0xFF38BDF8)
+                                      : (_isSuccess ? const Color(0xFF34D399) : const Color(0xFFF87171)),
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+
+                    if (_recentLogs.isNotEmpty) ...[
+                      const SizedBox(height: 24),
+                      Row(
+                        children: const [
+                          Icon(Icons.history_rounded, color: Color(0xFF38BDF8), size: 18),
+                          SizedBox(width: 8),
+                          Text(
+                            'Recent On-Screen Activity Logs',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      ListView.separated(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        itemCount: _recentLogs.length,
+                        separatorBuilder: (context, index) => const SizedBox(height: 10),
+                        itemBuilder: (context, index) {
+                          final log = _recentLogs[index];
+                          final bool isTimeIn = log['action_type'] == 'Time In';
+                          final Uint8List? photoBytes = log['photo_bytes'];
+                          final String actualAddress = (log['actual_address'] ?? '').toString();
+
+                          return InkWell(
+                            onTap: () => _showValidLogReceiptPopup(log),
+                            borderRadius: BorderRadius.circular(14),
+                            child: Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF131B2E),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: isTimeIn ? const Color(0xFF2563EB) : const Color(0xFFDC2626),
+                                  width: 1,
+                                ),
+                              ),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (photoBytes != null)
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: Image.memory(
+                                        photoBytes,
+                                        width: 54,
+                                        height: 54,
+                                        fit: BoxFit.cover,
+                                      ),
+                                    )
+                                  else
+                                    Container(
+                                      width: 54,
+                                      height: 54,
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF182238),
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: const Icon(Icons.person, color: Color(0xFF94A3B8)),
+                                    ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                log['employee_id'] ?? '',
+                                                style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontWeight: FontWeight.bold,
+                                                  fontSize: 14,
+                                                ),
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                              decoration: BoxDecoration(
+                                                color: isTimeIn
+                                                    ? const Color(0xFF2563EB).withOpacity(0.2)
+                                                    : const Color(0xFFDC2626).withOpacity(0.2),
+                                                borderRadius: BorderRadius.circular(6),
+                                              ),
+                                              child: Text(
+                                                (log['action_type'] ?? '').toString().toUpperCase(),
+                                                style: TextStyle(
+                                                  color: isTimeIn
+                                                      ? const Color(0xFF60A5FA)
+                                                      : const Color(0xFFF87171),
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.bold,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          '📍 ${actualAddress.isNotEmpty ? actualAddress : log['site_name']} • ${log['is_overtime'] == true ? 'OVERTIME' : 'REGULAR'}',
+                                          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          _formatTimestamp(log['timestamp'] as DateTime),
+                                          style: const TextStyle(color: Color(0xFF64748B), fontSize: 11),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
           ),
