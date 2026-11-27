@@ -76,7 +76,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
   int _serverOffsetMs = 0;
   final ValueNotifier<String> _liveClockNotifier = ValueNotifier<String>('--:--:-- --');
 
-  final List> _recentLogs = [];
+  final List<dynamic> _recentLogs = [];
 
   @override
   void initState() {
@@ -231,7 +231,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
         pngBytes,
         name: fileName,
       );
-      return null; // null means success
+      return null;
     } on GalException catch (e) {
       return 'Gallery error: ${e.type.message}';
     } catch (e) {
@@ -240,7 +240,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
   }
 
   /// Shows a pop-out receipt modal after a valid Time In / Time Out with Google Map preview & actual address
-  void _showValidLogReceiptPopup(Map<String, dynamic> logData) {
+  void _showValidLogReceiptPopup(Map logData) {
     final bool isTimeIn = logData['action_type'] == 'Time In';
     final Uint8List? photoBytes = logData['photo_bytes'];
     final Uint8List? mapTileBytes = logData['map_tile_bytes'];
@@ -619,7 +619,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
     }
   }
 
-  Future> _fetchCurrentLocation() async {
+  Future _fetchCurrentLocation() async {
     try {
       bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) {
@@ -838,9 +838,9 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
           )
           .timeout(const Duration(seconds: 15));
 
-      Map<String, dynamic> respData = {};
+      Map respData = {};
       try {
-        respData = jsonDecode(response.body) as Map<String, dynamic>;
+        respData = jsonDecode(response.body) as Map;
       } catch (_) {}
 
       if (response.statusCode == 200 && (respData['success'] == true || respData['status'] == 'success')) {
@@ -851,7 +851,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
         final String actualAddress = results[0] as String;
         final Uint8List? mapTileBytes = results[1] as Uint8List?;
 
-        final newLog = <String, dynamic>{
+        final newLog = {
           'employee_id': respData['employee_id'] ?? empId,
           'phone_number': phone,
           'site_name': respData['site_name'] ?? site,
