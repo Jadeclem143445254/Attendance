@@ -55,7 +55,6 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
   final TextEditingController _phoneController = TextEditingController();
   final TextEditingController _siteNameController = TextEditingController();
 
-  // Persistent FocusNodes prevent RawAutocomplete from losing focus & locking backspace on rebuilds
   final FocusNode _employeeIdFocus = FocusNode();
   final FocusNode _phoneFocus = FocusNode();
   final FocusNode _siteNameFocus = FocusNode();
@@ -75,10 +74,9 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
 
   Timer? _clockTimer;
   int _serverOffsetMs = 0;
-  // Isolated clock notifier so 1-second ticks do NOT rebuild TextFields
   final ValueNotifier<String> _liveClockNotifier = ValueNotifier<String>('--:--:-- --');
 
-  final List<dynamic> _recentLogs = [];
+  final List> _recentLogs = [];
 
   @override
   void initState() {
@@ -242,7 +240,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
   }
 
   /// Shows a pop-out receipt modal after a valid Time In / Time Out with Google Map preview & actual address
-  void _showValidLogReceiptPopup(Map logData) {
+  void _showValidLogReceiptPopup(Map<String, dynamic> logData) {
     final bool isTimeIn = logData['action_type'] == 'Time In';
     final Uint8List? photoBytes = logData['photo_bytes'];
     final Uint8List? mapTileBytes = logData['map_tile_bytes'];
@@ -300,10 +298,10 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
                                   ),
                                 ),
                                 const SizedBox(width: 10),
-                                Expanded(
+                                const Expanded(
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: const [
+                                    children: [
                                       Text(
                                         'SVTI Attendance Receipt',
                                         style: TextStyle(
@@ -354,7 +352,6 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
                                 ),
                               ),
                             const SizedBox(height: 10),
-                            // Visual Google Map Box
                             ClipRRect(
                               borderRadius: BorderRadius.circular(10),
                               child: Container(
@@ -381,7 +378,6 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
                                           style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
                                         ),
                                       ),
-                                    // Center Red Google Maps Pin Marker
                                     Center(
                                       child: Container(
                                         padding: const EdgeInsets.all(4),
@@ -399,7 +395,6 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
                                         ),
                                       ),
                                     ),
-                                    // Google Maps Watermark Badge
                                     Positioned(
                                       left: 8,
                                       bottom: 6,
@@ -843,9 +838,9 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
           )
           .timeout(const Duration(seconds: 15));
 
-      Map respData = {};
+      Map<String, dynamic> respData = {};
       try {
-        respData = jsonDecode(response.body) as Map;
+        respData = jsonDecode(response.body) as Map<String, dynamic>;
       } catch (_) {}
 
       if (response.statusCode == 200 && (respData['success'] == true || respData['status'] == 'success')) {
@@ -856,7 +851,7 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
         final String actualAddress = results[0] as String;
         final Uint8List? mapTileBytes = results[1] as Uint8List?;
 
-        final newLog = {
+        final newLog = <String, dynamic>{
           'employee_id': respData['employee_id'] ?? empId,
           'phone_number': phone,
           'site_name': respData['site_name'] ?? site,
@@ -909,8 +904,8 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
       builder: (context) => AlertDialog(
         backgroundColor: const Color(0xFF131B2E),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Row(
-          children: const [
+        title: const Row(
+          children: [
             Icon(Icons.power_settings_new, color: Color(0xFFDC2626), size: 24),
             SizedBox(width: 8),
             Text('Quit Application', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
@@ -1031,7 +1026,6 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
           focusNode: fieldFocusNode,
           keyboardType: keyboardType,
           textInputAction: textInputAction,
-          // Prevents Android IME and iOS Safari predictive text from locking Backspace
           autocorrect: false,
           enableSuggestions: false,
           enableIMEPersonalizedLearning: false,
@@ -1287,10 +1281,10 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
                             ),
                             child: Row(
                               children: [
-                                Expanded(
+                                const Expanded(
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: const [
+                                    children: [
                                       Text(
                                         'Mark as Overtime',
                                         style: TextStyle(
@@ -1527,8 +1521,8 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
 
                     if (_recentLogs.isNotEmpty) ...[
                       const SizedBox(height: 24),
-                      Row(
-                        children: const [
+                      const Row(
+                        children: [
                           Icon(Icons.history_rounded, color: Color(0xFF38BDF8), size: 18),
                           SizedBox(width: 8),
                           Text(
