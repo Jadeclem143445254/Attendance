@@ -42,11 +42,11 @@ class AttendanceHomeScreen extends StatefulWidget {
   const AttendanceHomeScreen({super.key});
 
   @override
-  State<AttendanceHomeScreen> createState() => _AttendanceHomeScreenState();
-}
-
-class _AttendanceHomeScreenState extends State<AttendanceHomeScreen> {
+  class _AttendanceHomeScreenState extends State<AttendanceHomeScreen> {
   final TextEditingController _nameController = TextEditingController();
+  final TextEditingController _phoneController = TextEditingController();
+  final ImagePicker _imagePicker = ImagePicker();
+
   String _serverBaseUrl = 'http://192.168.1.100:5000';
   List> _sites = [];
   String? _selectedSite;
@@ -57,15 +57,10 @@ class _AttendanceHomeScreenState extends State<AttendanceHomeScreen> {
   String _distanceStatusText = '';
   bool _isWithinGeofence = false;
   bool _isOvertime = false;
+
+  File? _capturedPhoto;
+  bool _isSubmitting = false;
   bool _isSubmittingLeave = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadSavedPreferences();
-  }
-
-  @override
   void dispose() {
     _nameController.dispose();
     _phoneController.dispose();
