@@ -51,7 +51,7 @@ class _AttendanceHomeScreenState extends State<AttendanceHomeScreen> {
   final ImagePicker _imagePicker = ImagePicker();
 
   String _serverBaseUrl = 'http://192.168.1.100:5000';
-  List> _sites = [];
+  List<dynamic> _sites = [];
   String? _selectedSite;
 
   double? _currentLat;
