@@ -47,9 +47,6 @@ class AttendanceHomeScreen extends StatefulWidget {
 
 class _AttendanceHomeScreenState extends State<AttendanceHomeScreen> {
   final TextEditingController _nameController = TextEditingController();
-  final TextEditingController _phoneController = TextEditingController();
-  final ImagePicker _imagePicker = ImagePicker();
-
   String _serverBaseUrl = 'http://192.168.1.100:5000';
   List> _sites = [];
   String? _selectedSite;
@@ -60,9 +57,6 @@ class _AttendanceHomeScreenState extends State<AttendanceHomeScreen> {
   String _distanceStatusText = '';
   bool _isWithinGeofence = false;
   bool _isOvertime = false;
-
-  File? _capturedPhoto;
-  bool _isSubmitting = false;
   bool _isSubmittingLeave = false;
 
   @override
