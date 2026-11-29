@@ -9,6 +9,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:camera/camera.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -145,6 +146,612 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
       cleaned = '${cleaned.substring(0, cleaned.length - 1)}.';
     }
     return cleaned;
+  }
+
+  /// Returns current Manila Date (date-only, 00:00:00) synced with server offset
+  DateTime _getManilaTodayDateOnly() {
+    final DateTime utcNow = DateTime.fromMillisecondsSinceEpoch(
+      DateTime.now().millisecondsSinceEpoch + _serverOffsetMs,
+      isUtc: true,
+    );
+    final DateTime manilaNow = utcNow.add(const Duration(hours: 8));
+    return DateTime(manilaNow.year, manilaNow.month, manilaNow.day);
+  }
+
+  String _formatDateOnly(DateTime dt) {
+    final String y = dt.year.toString();
+    final String m = dt.month.toString().padLeft(2, '0');
+    final String d = dt.day.toString().padLeft(2, '0');
+    return '$y-$m-$d';
+  }
+
+  String _getLeaveTypeTitle(String code) {
+    switch (code) {
+      case 'VL':
+        return 'VL - Vacation Leave';
+      case 'SL':
+        return 'SL - Sick Leave';
+      case 'EL':
+        return 'EL - Emergency Leave';
+      case 'BL':
+        return 'BL - Bereavement Leave';
+      default:
+        return code;
+    }
+  }
+
+  String _getLeavePolicyNotice(String code) {
+    switch (code) {
+      case 'VL':
+        return 'VACATION LEAVE (VL) POLICY:\n'
+            '• Attached Leave Form MUST be properly signed.\n'
+            '• Must be filed & attached at least 7 DAYS BEFORE the requested leave date.';
+      case 'SL':
+        return 'SICK LEAVE (SL) POLICY:\n'
+            '• Attached Leave Form MUST be properly signed.\n'
+            '• Must be filed & attached on the DAY AFTER RESUMPTION TO WORK.';
+      case 'EL':
+        return 'EMERGENCY LEAVE (EL) POLICY:\n'
+            '• Attached Leave Form MUST be properly signed.\n'
+            '• Must be filed & attached AFTER RESUMING WORK (same rule as SL).';
+      case 'BL':
+        return 'BEREAVEMENT LEAVE (BL) POLICY:\n'
+            '• Attached Leave Form MUST be properly signed.\n'
+            '• Must be filed & attached AFTER RESUMING WORK (same rule as SL).';
+      default:
+        return 'Attached Leave Form MUST be properly signed.';
+    }
+  }
+
+  /// Opens the Leave Attachment Modal for SL, VL, EL, and BL
+  void _openLeaveAttachmentDialog() {
+    FocusScope.of(context).unfocus();
+
+    final String empId = _employeeIdController.text.trim();
+    final String phone = _phoneController.text.trim();
+    final String site = _siteNameController.text.trim();
+
+    if (empId.isEmpty || phone.isEmpty || site.isEmpty) {
+      _setStatus(
+        'Please enter Full Name/ID, Phone Number, and Site Location first before attaching a Leave Form.',
+        isSuccess: false,
+      );
+      return;
+    }
+
+    final DateTime today = _getManilaTodayDateOnly();
+    String selectedLeaveType = 'VL';
+    DateTime leaveDate = today.add(const Duration(days: 7));
+    DateTime resumptionDate = today;
+
+    String? attachedFileName;
+    String? attachedFileExt;
+    String? attachedFileBase64;
+    int? attachedFileSizeBytes;
+    bool isSubmittingLeave = false;
+    String? dialogError;
+
+    final TextEditingController reasonController = TextEditingController();
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            final bool isVL = selectedLeaveType == 'VL';
+
+            String? validateRule() {
+              if (attachedFileBase64 == null || attachedFileName == null) {
+                return 'Please attach the properly signed Leave Form (PDF or Image).';
+              }
+              if (isVL) {
+                final int daysAdvance = leaveDate.difference(today).inDays;
+                if (daysAdvance < 7) {
+                  return 'VL Rule Violation: Vacation Leave must be filed at least 7 days before the requested date (Earliest valid date: ${_formatDateOnly(today.add(const Duration(days: 7)))}).';
+                }
+              } else {
+                // SL, EL, BL: must be filed on or after resumption to work (not before resuming)
+                if (leaveDate.isAfter(today)) {
+                  return '$selectedLeaveType Rule Violation: Leave date cannot be in the future. Attach after resuming work.';
+                }
+                if (resumptionDate.isAfter(today)) {
+                  return '$selectedLeaveType Rule Violation: You may only attach the signed form on or after your Resumption Date.';
+                }
+                if (resumptionDate.isBefore(leaveDate)) {
+                  return 'Resumption date cannot be earlier than the leave date.';
+                }
+              }
+              return null;
+            }
+
+            Future<void> pickSignedLeaveFile() async {
+              // Prompt the employee BEFORE opening file picker that form must be properly signed
+              final bool? acknowledged = await showDialog<bool>(
+                context: dialogContext,
+                builder: (warnCtx) => AlertDialog(
+                  backgroundColor: const Color(0xFF0F172A),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    side: const BorderSide(color: Color(0xFFF59E0B), width: 1.5),
+                  ),
+                  title: const Row(
+                    children: [
+                      Icon(Icons.verified_user_rounded, color: Color(0xFFF59E0B), size: 22),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Signed Leave Form Required',
+                          style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ],
+                  ),
+                  content: Text(
+                    'IMPORTANT REMINDER:\n\n'
+                    '1. The Leave Form you attach MUST BE PROPERLY SIGNED by you and your approving supervisor/manager.\n\n'
+                    '2. ${isVL ? "For VL: Must be attached at least 7 DAYS BEFORE the requested leave date." : "For $selectedLeaveType: Must be attached AFTER RESUMPTION TO WORK (day after return)."}',
+                    style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 13, height: 1.4),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(warnCtx).pop(false),
+                      child: const Text('Cancel', style: TextStyle(color: Color(0xFF94A3B8))),
+                    ),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF2563EB),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                      ),
+                      onPressed: () => Navigator.of(warnCtx).pop(true),
+                      child: const Text(
+                        'I Confirm It Is Signed',
+                        style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+
+              if (acknowledged != true) return;
+
+              try {
+                final FilePickerResult? result = await FilePicker.platform.pickFiles(
+                  type: FileType.custom,
+                  allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png'],
+                  withData: true,
+                );
+
+                if (result != null && result.files.isNotEmpty) {
+                  final PlatformFile file = result.files.first;
+                  final Uint8List? bytes = file.bytes;
+                  if (bytes == null || bytes.isEmpty) {
+                    setDialogState(() {
+                      dialogError = 'Unable to read selected file. Please choose another file.';
+                    });
+                    return;
+                  }
+                  if (bytes.length > 8 * 1024 * 1024) {
+                    setDialogState(() {
+                      dialogError = 'File is too large (Max 8 MB allowed).';
+                    });
+                    return;
+                  }
+
+                  setDialogState(() {
+                    attachedFileName = file.name;
+                    attachedFileExt = (file.extension ?? '').toLowerCase();
+                    attachedFileBase64 = base64Encode(bytes);
+                    attachedFileSizeBytes = bytes.length;
+                    dialogError = null;
+                  });
+                }
+              } catch (e) {
+                setDialogState(() {
+                  dialogError = 'Error selecting file: $e';
+                });
+              }
+            }
+
+            Future<void> selectLeaveDate() async {
+              final DateTime initial = isVL
+                  ? (leaveDate.isBefore(today.add(const Duration(days: 7)))
+                      ? today.add(const Duration(days: 7))
+                      : leaveDate)
+                  : (leaveDate.isAfter(today) ? today : leaveDate);
+
+              final DateTime? picked = await showDatePicker(
+                context: dialogContext,
+                initialDate: initial,
+                firstDate: isVL ? today.add(const Duration(days: 7)) : DateTime(today.year - 1),
+                lastDate: isVL ? DateTime(today.year + 2) : today,
+              );
+              if (picked != null) {
+                setDialogState(() {
+                  leaveDate = DateTime(picked.year, picked.month, picked.day);
+                  if (!isVL && resumptionDate.isBefore(leaveDate)) {
+                    resumptionDate = leaveDate.add(const Duration(days: 1)).isAfter(today)
+                        ? today
+                        : leaveDate.add(const Duration(days: 1));
+                  }
+                  dialogError = null;
+                });
+              }
+            }
+
+            Future<void> selectResumptionDate() async {
+              final DateTime? picked = await showDatePicker(
+                context: dialogContext,
+                initialDate: resumptionDate.isAfter(today) ? today : resumptionDate,
+                firstDate: leaveDate,
+                lastDate: today,
+              );
+              if (picked != null) {
+                setDialogState(() {
+                  resumptionDate = DateTime(picked.year, picked.month, picked.day);
+                  dialogError = null;
+                });
+              }
+            }
+
+            return AlertDialog(
+              backgroundColor: const Color(0xFF0F172A),
+              contentPadding: const EdgeInsets.all(18),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+                side: const BorderSide(color: Color(0xFF8B5CF6), width: 1.5),
+              ),
+              title: const Row(
+                children: [
+                  Icon(Icons.assignment_turned_in_rounded, color: Color(0xFFA78BFA), size: 22),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Attach Signed Leave Form',
+                      style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 350,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // Employee summary badge
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF131B2E),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0xFF1E293B)),
+                        ),
+                        child: Text(
+                          '👤 $empId  •  📍 $site',
+                          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12, fontWeight: FontWeight.w600),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // Leave Type Selector (SL, VL, EL, BL)
+                      const Text(
+                        'Leave Category *',
+                        style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12, fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF182238),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0xFF334155)),
+                        ),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<String>(
+                            value: selectedLeaveType,
+                            dropdownColor: const Color(0xFF1E293B),
+                            isExpanded: true,
+                            style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w600),
+                            items: const [
+                              DropdownMenuItem(value: 'VL', child: Text('VL - Vacation Leave (7 Days Advance)')),
+                              DropdownMenuItem(value: 'SL', child: Text('SL - Sick Leave (After Resumption)')),
+                              DropdownMenuItem(value: 'EL', child: Text('EL - Emergency Leave (After Resumption)')),
+                              DropdownMenuItem(value: 'BL', child: Text('BL - Bereavement Leave (After Resumption)')),
+                            ],
+                            onChanged: (val) {
+                              if (val == null) return;
+                              setDialogState(() {
+                                selectedLeaveType = val;
+                                dialogError = null;
+                                if (selectedLeaveType == 'VL') {
+                                  leaveDate = today.add(const Duration(days: 7));
+                                } else {
+                                  leaveDate = today.subtract(const Duration(days: 1));
+                                  resumptionDate = today;
+                                }
+                              });
+                            },
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+
+                      // Policy Rule Banner
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1E1B4B),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0xFF6366F1)),
+                        ),
+                        child: Text(
+                          _getLeavePolicyNotice(selectedLeaveType),
+                          style: const TextStyle(color: Color(0xFFC7D2FE), fontSize: 11.5, height: 1.35),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // Requested / Leave Date Picker
+                      Text(
+                        isVL ? 'Requested Leave Date (Min. 7 Days Advance) *' : 'Actual Leave Date *',
+                        style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12, fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 6),
+                      InkWell(
+                        onTap: selectLeaveDate,
+                        borderRadius: BorderRadius.circular(10),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF182238),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: const Color(0xFF334155)),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                _formatDateOnly(leaveDate),
+                                style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.bold),
+                              ),
+                              const Icon(Icons.calendar_today_rounded, color: Color(0xFF38BDF8), size: 18),
+                            ],
+                          ),
+                        ),
+                      ),
+
+                      // Resumption Date Picker (For SL, EL, BL)
+                      if (!isVL) ...[
+                        const SizedBox(height: 12),
+                        const Text(
+                          'Date of Resumption to Work *',
+                          style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12, fontWeight: FontWeight.bold),
+                        ),
+                        const SizedBox(height: 6),
+                        InkWell(
+                          onTap: selectResumptionDate,
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF182238),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: const Color(0xFF334155)),
+                            ),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text(
+                                  _formatDateOnly(resumptionDate),
+                                  style: const TextStyle(color: Color(0xFF34D399), fontSize: 13.5, fontWeight: FontWeight.bold),
+                                ),
+                                const Icon(Icons.event_available_rounded, color: Color(0xFF34D399), size: 18),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+
+                      const SizedBox(height: 12),
+
+                      // Optional Additional Note / Remarks
+                      const Text(
+                        'Reason / Additional Remarks (Optional)',
+                        style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12, fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: reasonController,
+                        maxLines: 2,
+                        style: const TextStyle(color: Colors.white, fontSize: 13),
+                        decoration: InputDecoration(
+                          hintText: 'e.g., Medical check-up, Family emergency...',
+                          hintStyle: const TextStyle(color: Color(0xFF64748B), fontSize: 12),
+                          filled: true,
+                          fillColor: const Color(0xFF182238),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: const BorderSide(color: Color(0xFF334155)),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: const BorderSide(color: Color(0xFF334155)),
+                          ),
+                        ),
+                      ),
+
+                      const SizedBox(height: 14),
+
+                      // Attach Signed Form Button
+                      InkWell(
+                        onTap: isSubmittingLeave ? null : pickSignedLeaveFile,
+                        borderRadius: BorderRadius.circular(10),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                          decoration: BoxDecoration(
+                            color: attachedFileName == null
+                                ? const Color(0xFF182238)
+                                : const Color(0xFF064E3B).withOpacity(0.5),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: attachedFileName == null ? const Color(0xFFF59E0B) : const Color(0xFF10B981),
+                              width: 1.3,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                attachedFileName == null ? Icons.attach_file_rounded : Icons.check_circle_rounded,
+                                color: attachedFileName == null ? const Color(0xFFF59E0B) : const Color(0xFF34D399),
+                                size: 20,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  attachedFileName == null
+                                      ? 'Attach Properly Signed Leave Form (PDF/JPG/PNG) *'
+                                      : '$attachedFileName (${((attachedFileSizeBytes ?? 0) / 1024).toStringAsFixed(1)} KB)',
+                                  style: TextStyle(
+                                    color: attachedFileName == null ? const Color(0xFFFBBF24) : const Color(0xFF34D399),
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+
+                      if (dialogError != null) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF450A0A),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0xFFDC2626)),
+                          ),
+                          child: Text(
+                            dialogError!,
+                            style: const TextStyle(color: Color(0xFFF87171), fontSize: 11.5, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: isSubmittingLeave ? null : () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Cancel', style: TextStyle(color: Color(0xFF94A3B8))),
+                ),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF7C3AED),
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  onPressed: isSubmittingLeave
+                      ? null
+                      : () async {
+                          final String? validationErr = validateRule();
+                          if (validationErr != null) {
+                            setDialogState(() => dialogError = validationErr);
+                            return;
+                          }
+
+                          setDialogState(() {
+                            isSubmittingLeave = true;
+                            dialogError = null;
+                          });
+
+                          await _saveInputsToHistory(empId, phone, site);
+
+                          try {
+                            final String leaveDateStr = _formatDateOnly(leaveDate);
+                            final String resumptionDateStr = isVL ? '' : _formatDateOnly(resumptionDate);
+                            final String userNote = reasonController.text.trim();
+                            final String autoRemark = isVL
+                                ? 'On $selectedLeaveType (Signed Form Attached - Filed in Advance for $leaveDateStr)${userNote.isNotEmpty ? " | Note: $userNote" : ""}'
+                                : 'On $selectedLeaveType (Signed Form Attached upon Resumption $resumptionDateStr for $leaveDateStr)${userNote.isNotEmpty ? " | Note: $userNote" : ""}';
+
+                            final Uri uri = Uri.parse('$_backendBaseUrl/api/leaves');
+                            final response = await http
+                                .post(
+                                  uri,
+                                  headers: {'Content-Type': 'application/json'},
+                                  body: jsonEncode({
+                                    'employee_id': empId,
+                                    'phone_number': phone,
+                                    'site_name': site,
+                                    'leave_type': selectedLeaveType,
+                                    'leave_date': leaveDateStr,
+                                    'resumption_date': resumptionDateStr,
+                                    'remarks': autoRemark,
+                                    'file_name': attachedFileName,
+                                    'file_ext': attachedFileExt,
+                                    'attachment_base64': attachedFileBase64,
+                                  }),
+                                )
+                                .timeout(const Duration(seconds: 20));
+
+                            Map respData = {};
+                            try {
+                              respData = jsonDecode(response.body) as Map;
+                            } catch (_) {}
+
+                            if (response.statusCode == 200 &&
+                                (respData['success'] == true || respData['status'] == 'success')) {
+                              if (dialogContext.mounted) {
+                                Navigator.of(dialogContext).pop();
+                              }
+                              _setStatus(
+                                respData['message'] ??
+                                    '${_getLeaveTypeTitle(selectedLeaveType)} form ($leaveDateStr) submitted with signed attachment!',
+                                isSuccess: true,
+                              );
+                            } else {
+                              setDialogState(() {
+                                isSubmittingLeave = false;
+                                dialogError = (respData['error'] ??
+                                        respData['message'] ??
+                                        'Server rejected leave submission (${response.statusCode}).')
+                                    .toString();
+                              });
+                            }
+                          } catch (e) {
+                            setDialogState(() {
+                              isSubmittingLeave = false;
+                              dialogError = 'Network error: Unable to upload leave form. Check your internet connection.';
+                            });
+                          }
+                        },
+                  icon: isSubmittingLeave
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                        )
+                      : const Icon(Icons.cloud_upload_rounded, color: Colors.white, size: 18),
+                  label: Text(
+                    isSubmittingLeave ? 'Uploading...' : 'Submit Signed Leave',
+                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
   }
 
   /// Resolves GPS coordinates into an actual street/city address
@@ -530,19 +1137,29 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
                                     child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
                                   )
                                 : Icon(
-                                    isSaved ? Icons.check_circle_rounded : Icons.download_rounded,
+                                    isSaved ? Icons.check_circle : Icons.download_rounded,
                                     color: Colors.white,
                                     size: 18,
                                   ),
                             label: Text(
-                              isSaved ? 'Saved to Gallery' : 'Save Screenshot',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 13,
-                              ),
+                              isSaving
+                                  ? 'Saving...'
+                                  : isSaved
+                                      ? 'Saved to Gallery'
+                                      : 'Save Proof to Gallery',
+                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                            ),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: isSaved ? const Color(0xFF059669) : const Color(0xFF2563EB),
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                             ),
                           ),
+                        ),
+                        const SizedBox(width: 10),
+                        TextButton(
+                          onPressed: () => Navigator.of(ctx).pop(),
+                          child: const Text('Close', style: TextStyle(color: Colors.white70)),
                         ),
                       ],
                     ),
@@ -556,1168 +1173,317 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
     );
   }
 
-  Widget _receiptDetailRow(String label, String value, {Color valueColor = Colors.white}) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SizedBox(
-          width: 96,
-          child: Text(
-            label,
-            style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5),
+  Widget _buildLogRow(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3.0),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 82,
+            child: Text(
+              label,
+              style: const TextStyle(color: Colors.white54, fontSize: 12, fontWeight: FontWeight.w600),
+            ),
           ),
-        ),
-        Expanded(
-          child: Text(
-            value,
-            style: TextStyle(
-              color: valueColor,
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
+          Expanded(
+            child: Text(
+              value,
+              style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
             ),
-            textAlign: TextAlign.right,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Future<void> _syncServerClock() async {
-    try {
-      final int t0 = DateTime.now().millisecondsSinceEpoch;
-      final res = await http
-          .get(Uri.parse('$_backendBaseUrl/api/server-time'))
-          .timeout(const Duration(seconds: 4));
-      if (res.statusCode == 200) {
-        final data = jsonDecode(res.body);
-        final int t1 = DateTime.now().millisecondsSinceEpoch;
-        final int rttHalf = ((t1 - t0) / 2).round();
-        if (data['epoch_ms'] != null) {
-          _serverOffsetMs = (data['epoch_ms'] as int) + rttHalf - t1;
-          _updateClockDisplay();
-        }
-      }
-    } catch (_) {}
-  }
-
-  void _updateClockDisplay() {
-    final DateTime utcNow = DateTime.fromMillisecondsSinceEpoch(
-      DateTime.now().millisecondsSinceEpoch + _serverOffsetMs,
-      isUtc: true,
-    );
-    final DateTime manilaNow = utcNow.add(const Duration(hours: 8));
-    final int hourNum = manilaNow.hour == 0
-        ? 12
-        : (manilaNow.hour > 12 ? manilaNow.hour - 12 : manilaNow.hour);
-    final String hh = hourNum.toString().padLeft(2, '0');
-    final String mm = manilaNow.minute.toString().padLeft(2, '0');
-    final String ss = manilaNow.second.toString().padLeft(2, '0');
-    final String period = manilaNow.hour >= 12 ? 'PM' : 'AM';
-
-    if (mounted) {
-      _liveClockNotifier.value = '$hh:$mm:$ss $period';
-    }
-  }
-
-  Future _fetchCurrentLocation() async {
-    try {
-      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) {
-        return {'latitude': 0.0, 'longitude': 0.0};
-      }
-
-      LocationPermission permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-        if (permission == LocationPermission.denied ||
-            permission == LocationPermission.deniedForever) {
-          return {'latitude': 0.0, 'longitude': 0.0};
-        }
-      }
-
-      if (permission == LocationPermission.deniedForever) {
-        return {'latitude': 0.0, 'longitude': 0.0};
-      }
-
-      Position position = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
-        timeLimit: const Duration(seconds: 5),
-      );
-      return {'latitude': position.latitude, 'longitude': position.longitude};
-    } catch (_) {
-      try {
-        final lastPos = await Geolocator.getLastKnownPosition();
-        if (lastPos != null) {
-          return {'latitude': lastPos.latitude, 'longitude': lastPos.longitude};
-        }
-      } catch (_) {}
-      return {'latitude': 0.0, 'longitude': 0.0};
-    }
-  }
-
-  Future<Uint8List?> _tryDesktopLiveCamera() async {
-    CameraController? controller;
-    try {
-      final cameras = await availableCameras();
-      if (cameras.isEmpty) return null;
-
-      final camera = cameras.firstWhere(
-        (cam) => cam.lensDirection == CameraLensDirection.front,
-        orElse: () => cameras.first,
-      );
-
-      controller = CameraController(
-        camera,
-        ResolutionPreset.medium,
-        enableAudio: false,
-      );
-
-      await controller.initialize();
-
-      if (!mounted) {
-        await controller.dispose();
-        return null;
-      }
-
-      Uint8List? capturedBytes;
-
-      await showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (dialogContext) {
-          return AlertDialog(
-            backgroundColor: const Color(0xFF131B2E),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-            title: const Text(
-              'Live Selfie Verification',
-              style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
-              textAlign: TextAlign.center,
-            ),
-            content: SizedBox(
-              width: 320,
-              height: 320,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: CameraPreview(controller!),
-              ),
-            ),
-            actionsAlignment: MainAxisAlignment.center,
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('Cancel', style: TextStyle(color: Color(0xFF94A3B8))),
-              ),
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF2563EB),
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                ),
-                onPressed: () async {
-                  try {
-                    final photo = await controller!.takePicture();
-                    capturedBytes = await photo.readAsBytes();
-                  } catch (_) {}
-                  if (dialogContext.mounted) {
-                    Navigator.of(dialogContext).pop();
-                  }
-                },
-                icon: const Icon(Icons.camera_alt, color: Colors.white, size: 18),
-                label: const Text('Snap Photo', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-              ),
-            ],
-          );
-        },
-      );
-
-      await controller.dispose();
-      return capturedBytes;
-    } catch (_) {
-      if (controller != null) {
-        await controller.dispose();
-      }
-      return null;
-    }
-  }
-
-  Future<void> _captureSelfie() async {
-    FocusScope.of(context).unfocus();
-    try {
-      final bool isMobileDevice = defaultTargetPlatform == TargetPlatform.android ||
-          defaultTargetPlatform == TargetPlatform.iOS;
-
-      if (kIsWeb && !isMobileDevice) {
-        final bytes = await _tryDesktopLiveCamera();
-        if (bytes != null) {
-          setState(() {
-            _imageBytes = bytes;
-            _photoBase64 = base64Encode(bytes);
-          });
-          _setStatus(
-            'Selfie captured successfully!',
-            isSuccess: true,
-            autoDismissAfter: const Duration(milliseconds: 3500),
-          );
-          return;
-        }
-      }
-
-      final ImagePicker picker = ImagePicker();
-      final XFile? photo = await picker.pickImage(
-        source: ImageSource.camera,
-        preferredCameraDevice: CameraDevice.front,
-        maxWidth: 800,
-        maxHeight: 800,
-        imageQuality: 85,
-      );
-
-      if (photo != null) {
-        final bytes = await photo.readAsBytes();
-        setState(() {
-          _imageBytes = bytes;
-          _photoBase64 = base64Encode(bytes);
-        });
-        _setStatus(
-          'Selfie captured successfully!',
-          isSuccess: true,
-          autoDismissAfter: const Duration(milliseconds: 3500),
-        );
-      }
-    } catch (e) {
-      _setStatus('Unable to access camera: $e', isSuccess: false);
-    }
-  }
-
-  Future<void> _submitAttendance(String actionType) async {
-    FocusScope.of(context).unfocus();
-
-    final String empId = _employeeIdController.text.trim();
-    final String phone = _phoneController.text.trim();
-    final String site = _siteNameController.text.trim();
-
-    if (empId.isEmpty || phone.isEmpty || site.isEmpty) {
-      _setStatus('All fields (Name/ID, Phone, Site Location) are required.', isSuccess: false);
-      return;
-    }
-
-    if (_imageBytes == null || _photoBase64 == null) {
-      _setStatus('Selfie verification photo is mandatory for $actionType.', isSuccess: false);
-      return;
-    }
-
-    await _saveInputsToHistory(empId, phone, site);
-
-    setState(() {
-      _isLoading = true;
-      _activeAction = actionType;
-      _statusDismissTimer?.cancel();
-      _statusMessage = 'Recording $actionType... Please wait';
-      _isSuccess = true;
-    });
-
-    try {
-      final loc = await _fetchCurrentLocation();
-      final double lat = (loc['latitude'] as num?)?.toDouble() ?? 0.0;
-      final double lng = (loc['longitude'] as num?)?.toDouble() ?? 0.0;
-      final Uri uri = Uri.parse('$_backendBaseUrl/api/attendance');
-
-      final response = await http
-          .post(
-            uri,
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'employee_id': empId,
-              'phone_number': phone,
-              'site_name': site,
-              'action_type': actionType,
-              'is_overtime': _isOvertime,
-              'latitude': lat,
-              'longitude': lng,
-              'photo_base64': _photoBase64 ?? '',
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
-
-      Map respData = {};
-      try {
-        respData = jsonDecode(response.body) as Map;
-      } catch (_) {}
-
-      if (response.statusCode == 200 && (respData['success'] == true || respData['status'] == 'success')) {
-        final results = await Future.wait([
-          _resolveActualAddress(lat, lng),
-          _fetchGoogleMapTileBytes(lat, lng),
-        ]);
-        final String actualAddress = results[0] as String;
-        final Uint8List? mapTileBytes = results[1] as Uint8List?;
-
-        final newLog = {
-          'employee_id': respData['employee_id'] ?? empId,
-          'phone_number': phone,
-          'site_name': respData['site_name'] ?? site,
-          'action_type': actionType,
-          'is_overtime': _isOvertime,
-          'timestamp': DateTime.now(),
-          'latitude': lat,
-          'longitude': lng,
-          'actual_address': actualAddress,
-          'map_tile_bytes': mapTileBytes,
-          'photo_bytes': _imageBytes,
-        };
-
-        setState(() {
-          _recentLogs.insert(0, newLog);
-          _isLoading = false;
-          _activeAction = null;
-        });
-
-        _setStatus(respData['message'] ?? '$actionType recorded successfully!', isSuccess: true);
-        _resetPhotoAndOvertimeOnly();
-
-        if (mounted) {
-          _showValidLogReceiptPopup(newLog);
-        }
-      } else {
-        final String rawErr = (respData['error'] ??
-                respData['message'] ??
-                'Check-in rejected by server (${response.statusCode}).')
-            .toString();
-        _setStatus(_sanitizeErrorMessage(rawErr), isSuccess: false);
-      }
-    } catch (e) {
-      _setStatus('Network error: Unable to reach SVTI server. Please check internet connection.', isSuccess: false);
-    } finally {
-      if (mounted && _isLoading) {
-        setState(() {
-          _isLoading = false;
-          _activeAction = null;
-        });
-      }
-    }
-  }
-
-  /// Prompts to quit the application cleanly without resetting any input fields
-  void _confirmPowerExit() {
-    FocusScope.of(context).unfocus();
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF131B2E),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(
-          children: [
-            Icon(Icons.power_settings_new, color: Color(0xFFDC2626), size: 24),
-            SizedBox(width: 8),
-            Text('Quit Application', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
-          ],
-        ),
-        content: const Text(
-          'Are you sure you want to close SVTI Mobile? (Your entered details will remain saved.)',
-          style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Cancel', style: TextStyle(color: Color(0xFF94A3B8))),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFFDC2626),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-            ),
-            onPressed: () {
-              Navigator.of(context).pop();
-              SystemNavigator.pop();
-            },
-            child: const Text('Quit App', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
           ),
         ],
       ),
     );
   }
 
-  void _setStatus(String message, {required bool isSuccess, Duration? autoDismissAfter}) {
-    _statusDismissTimer?.cancel();
-    setState(() {
-      _statusMessage = message;
-      _isSuccess = isSuccess;
-    });
-
-    if (autoDismissAfter != null) {
-      _statusDismissTimer = Timer(autoDismissAfter, () {
-        if (mounted && _statusMessage == message) {
-          setState(() {
-            _statusMessage = null;
-          });
-        }
-      });
-    }
-  }
-
-  void _resetPhotoAndOvertimeOnly() {
-    setState(() {
-      _photoBase64 = null;
-      _imageBytes = null;
-      _isOvertime = false;
-    });
-  }
-
   @override
-  void dispose() {
-    _clockTimer?.cancel();
-    _statusDismissTimer?.cancel();
-    _liveClockNotifier.dispose();
-    _employeeIdController.dispose();
-    _phoneController.dispose();
-    _siteNameController.dispose();
-    _employeeIdFocus.dispose();
-    _phoneFocus.dispose();
-    _siteNameFocus.dispose();
-    super.dispose();
-  }
-
-  String _formatTimestamp(DateTime dt) {
-    final String month = dt.month.toString().padLeft(2, '0');
-    final String day = dt.day.toString().padLeft(2, '0');
-    final String year = dt.year.toString();
-    final int hourNum = dt.hour == 0 ? 12 : (dt.hour > 12 ? dt.hour - 12 : dt.hour);
-    final String hour = hourNum.toString().padLeft(2, '0');
-    final String minute = dt.minute.toString().padLeft(2, '0');
-    final String period = dt.hour >= 12 ? 'PM' : 'AM';
-    return '$month/$day/$year $hour:$minute $period';
-  }
-
-  Widget _buildAutocompleteField({
-    required TextEditingController controller,
-    required FocusNode focusNode,
-    required List<String> suggestions,
-    String? labelText,
-    required String hintText,
-    required IconData icon,
-    TextInputType keyboardType = TextInputType.text,
-    TextInputAction textInputAction = TextInputAction.next,
-  }) {
-    return RawAutocomplete<String>(
-      textEditingController: controller,
-      focusNode: focusNode,
-      optionsBuilder: (TextEditingValue textEditingValue) {
-        if (suggestions.isEmpty) return const Iterable<String>.empty();
-        final query = textEditingValue.text.trim().toLowerCase();
-        if (query.isEmpty) {
-          return suggestions;
-        }
-        return suggestions.where((option) => option.toLowerCase().contains(query));
-      },
-      onSelected: (String selection) {
-        controller.value = TextEditingValue(
-          text: selection,
-          selection: TextSelection.collapsed(offset: selection.length),
-        );
-        focusNode.unfocus();
-      },
-      fieldViewBuilder: (
-        BuildContext context,
-        TextEditingController fieldController,
-        FocusNode fieldFocusNode,
-        VoidCallback onFieldSubmitted,
-      ) {
-        return TextField(
-          controller: fieldController,
-          focusNode: fieldFocusNode,
-          keyboardType: keyboardType,
-          textInputAction: textInputAction,
-          autocorrect: false,
-          enableSuggestions: false,
-          enableIMEPersonalizedLearning: false,
-          style: const TextStyle(color: Colors.white, fontSize: 14),
-          decoration: InputDecoration(
-            labelText: labelText,
-            hintText: hintText,
-            labelStyle: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
-            hintStyle: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
-            prefixIcon: Icon(icon, color: const Color(0xFF38BDF8), size: 20),
-            suffixIcon: suggestions.isNotEmpty
-                ? IconButton(
-                    icon: const Icon(Icons.arrow_drop_down_rounded, color: Color(0xFF94A3B8), size: 24),
-                    tooltip: 'Show saved entries',
-                    onPressed: () {
-                      fieldFocusNode.requestFocus();
-                      final current = fieldController.text;
-                      fieldController.value = TextEditingValue(
-                        text: current,
-                        selection: TextSelection.collapsed(offset: current.length),
-                      );
-                    },
-                  )
-                : null,
-            filled: true,
-            fillColor: const Color(0xFF182238),
-            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(12),
-              borderSide: const BorderSide(color: Color(0xFF1E293B)),
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(12),
-              borderSide: const BorderSide(color: Color(0xFF1E293B)),
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(12),
-              borderSide: const BorderSide(color: Color(0xFF2563EB), width: 1.5),
-            ),
+  Widget build(BuildContext context) {
+    final bool isBusy = _isSubmitting || _isSubmittingLeave;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('SVTI Field Attendance', style: TextStyle(fontWeight: FontWeight.bold)),
+        backgroundColor: const Color(0xFF020617),
+        actions: [
+          IconButton(
+            tooltip: 'Sync Server Sites',
+            icon: const Icon(Icons.sync),
+            onPressed: _syncSitesFromServer,
           ),
-        );
-      },
-      optionsViewBuilder: (
-        BuildContext context,
-        AutocompleteOnSelected<String> onSelected,
-        Iterable<String> options,
-      ) {
-        return Align(
-          alignment: Alignment.topLeft,
-          child: Material(
-            color: Colors.transparent,
-            child: Container(
-              width: 340,
-              margin: const EdgeInsets.only(top: 4),
-              constraints: const BoxConstraints(maxHeight: 180),
+          IconButton(
+            tooltip: 'Server Settings',
+            icon: const Icon(Icons.settings),
+            onPressed: _showServerSettingsDialog,
+          ),
+        ],
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // EMPLOYEE DETAILS CARD
+            Container(
+              padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
                 color: const Color(0xFF1E293B),
                 borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: const Color(0xFF38BDF8), width: 1),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.45),
-                    blurRadius: 12,
-                    offset: const Offset(0, 6),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'EMPLOYEE IDENTIFICATION',
+                    style: TextStyle(color: Color(0xFF38BDF8), fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 0.8),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _nameController,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: InputDecoration(
+                      labelText: 'Employee Full Name',
+                      prefixIcon: const Icon(Icons.person, color: Color(0xFF38BDF8)),
+                      filled: true,
+                      fillColor: const Color(0xFF0F172A),
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _phoneController,
+                    keyboardType: TextInputType.phone,
+                    decoration: InputDecoration(
+                      labelText: 'Mobile Number (Optional)',
+                      prefixIcon: const Icon(Icons.phone_android, color: Color(0xFF38BDF8)),
+                      filled: true,
+                      fillColor: const Color(0xFF0F172A),
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
                   ),
                 ],
               ),
-              child: ListView.separated(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                shrinkWrap: true,
-                itemCount: options.length,
-                separatorBuilder: (_, __) => const Divider(height: 1, color: Color(0xFF334155)),
-                itemBuilder: (BuildContext context, int index) {
-                  final String option = options.elementAt(index);
-                  return InkWell(
-                    onTap: () => onSelected(option),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.history_rounded, color: Color(0xFF38BDF8), size: 16),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              option,
-                              style: const TextStyle(color: Colors.white, fontSize: 13),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
             ),
-          ),
-        );
-      },
-    );
-  }
 
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: () => FocusScope.of(context).unfocus(),
-      child: Scaffold(
-        backgroundColor: const Color(0xFF090D16),
-        body: SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 20.0, vertical: 16.0),
-            child: Center(
-              child: Container(
-                constraints: const BoxConstraints(maxWidth: 420),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF131B2E),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: const Color(0xFF1E293B)),
+            const SizedBox(height: 14),
+
+            // GPS SITE SELECTION CARD
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFF1E293B),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'PROJECT SITE & GPS LOCATION',
+                        style: TextStyle(color: Color(0xFF38BDF8), fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 0.8),
                       ),
-                      child: Column(
-                        children: [
-                          Row(
-                            children: [
-                              Container(
-                                width: 46,
-                                height: 46,
-                                padding: const EdgeInsets.all(4),
-                                decoration: BoxDecoration(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                child: Image.asset(
-                                  'assets/svti_logo.png',
-                                  fit: BoxFit.contain,
-                                  errorBuilder: (context, error, stackTrace) => const Icon(
-                                    Icons.business_rounded,
-                                    color: Color(0xFF2563EB),
-                                    size: 26,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const Text(
-                                      'SVTI Mobile',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 17,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                    const Text(
-                                      'Employee Field Attendance',
-                                      style: TextStyle(
-                                        color: Color(0xFF94A3B8),
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    ValueListenableBuilder<String>(
-                                      valueListenable: _liveClockNotifier,
-                                      builder: (context, clockText, _) {
-                                        return Text(
-                                          clockText,
-                                          style: const TextStyle(
-                                            color: Color(0xFF38BDF8),
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w700,
-                                            fontFamily: 'monospace',
-                                          ),
-                                        );
-                                      },
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              IconButton(
-                                tooltip: 'Quit Application',
-                                icon: const Icon(Icons.power_settings_new, color: Color(0xFFDC2626), size: 24),
-                                onPressed: _confirmPowerExit,
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          Container(
-                            height: 26,
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF0F172A),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: const Color(0xFF1E293B)),
-                            ),
-                            child: const _ScrollingMarqueeText(
-                              text: 'Spirituality, Efficiency, Responsiveness, Viability, and Excellence',
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                    const SizedBox(height: 16),
-
-                    Container(
-                      padding: const EdgeInsets.all(16.0),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF131B2E),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: const Color(0xFF1E293B)),
-                      ),
-                      child: Column(
-                        children: [
-                          _buildAutocompleteField(
-                            controller: _employeeIdController,
-                            focusNode: _employeeIdFocus,
-                            suggestions: _savedEmpIds,
-                            hintText: 'Full Name / ID *',
-                            icon: Icons.person_outline,
-                          ),
-                          const SizedBox(height: 12),
-                          _buildAutocompleteField(
-                            controller: _phoneController,
-                            focusNode: _phoneFocus,
-                            suggestions: _savedPhones,
-                            hintText: 'Phone Number *',
-                            icon: Icons.smartphone,
-                            keyboardType: TextInputType.phone,
-                          ),
-                          const SizedBox(height: 12),
-                          _buildAutocompleteField(
-                            controller: _siteNameController,
-                            focusNode: _siteNameFocus,
-                            suggestions: _savedSites,
-                            labelText: 'Site Location *',
-                            hintText: 'Site Location *',
-                            icon: Icons.location_on_outlined,
-                            textInputAction: TextInputAction.done,
-                          ),
-                          const SizedBox(height: 14),
-
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF182238),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Row(
-                              children: [
-                                const Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        'Mark as Overtime',
-                                        style: TextStyle(
-                                          color: Colors.white,
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 13,
-                                        ),
-                                      ),
-                                      SizedBox(height: 2),
-                                      Text(
-                                        'Toggle on if logging overtime hours',
-                                        style: TextStyle(
-                                          color: Color(0xFF94A3B8),
-                                          fontSize: 11,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Checkbox(
-                                  value: _isOvertime,
-                                  activeColor: const Color(0xFF2563EB),
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-                                  side: const BorderSide(color: Color(0xFF475569)),
-                                  onChanged: (val) => setState(() => _isOvertime = val ?? false),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                    const SizedBox(height: 16),
-
-                    InkWell(
-                      onTap: _isLoading ? null : _captureSelfie,
-                      borderRadius: BorderRadius.circular(12),
-                      child: Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF131B2E),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: _imageBytes == null ? const Color(0xFFE11D48) : const Color(0xFF2563EB),
-                            width: 1.5,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
+                      InkWell(
+                        onTap: _refreshGpsLocation,
+                        child: const Row(
                           children: [
-                            Icon(
-                              Icons.camera_alt_outlined,
-                              color: _imageBytes == null ? const Color(0xFFF43F5E) : const Color(0xFF38BDF8),
-                              size: 18,
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              _imageBytes == null ? 'Take Selfie Verification *' : 'Selfie Verified ✓',
-                              style: TextStyle(
-                                color: _imageBytes == null ? const Color(0xFFF43F5E) : const Color(0xFF38BDF8),
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-
-                    if (_imageBytes != null) ...[
-                      const SizedBox(height: 12),
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(12),
-                        child: Image.memory(
-                          _imageBytes!,
-                          height: 160,
-                          width: double.infinity,
-                          fit: BoxFit.cover,
-                        ),
-                      ),
-                    ],
-
-                    const SizedBox(height: 16),
-
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Material(
-                            color: Colors.transparent,
-                            child: InkWell(
-                              onTap: _isLoading ? null : () => _submitAttendance('Time In'),
-                              borderRadius: BorderRadius.circular(12),
-                              child: Container(
-                                height: 48,
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFF2563EB),
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    if (_isLoading && _activeAction == 'Time In') ...[
-                                      const SizedBox(
-                                        width: 18,
-                                        height: 18,
-                                        child: CircularProgressIndicator(
-                                          color: Colors.white,
-                                          strokeWidth: 2,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                    ] else ...[
-                                      const Icon(Icons.arrow_forward_rounded, color: Colors.white, size: 18),
-                                      const SizedBox(width: 6),
-                                    ],
-                                    const Text(
-                                      'TIME IN',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 13,
-                                        letterSpacing: 0.5,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Material(
-                            color: Colors.transparent,
-                            child: InkWell(
-                              onTap: _isLoading ? null : () => _submitAttendance('Time Out'),
-                              borderRadius: BorderRadius.circular(12),
-                              child: Container(
-                                height: 48,
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFFDC2626),
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    if (_isLoading && _activeAction == 'Time Out') ...[
-                                      const SizedBox(
-                                        width: 18,
-                                        height: 18,
-                                        child: CircularProgressIndicator(
-                                          color: Colors.white,
-                                          strokeWidth: 2,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                    ] else ...[
-                                      const Icon(Icons.logout_rounded, color: Colors.white, size: 18),
-                                      const SizedBox(width: 6),
-                                    ],
-                                    const Text(
-                                      'TIME OUT',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 13,
-                                        letterSpacing: 0.5,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-
-                    if (_statusMessage != null) ...[
-                      const SizedBox(height: 16),
-                      AnimatedContainer(
-                        duration: const Duration(milliseconds: 300),
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                        decoration: BoxDecoration(
-                          color: _isLoading
-                              ? const Color(0xFF1E293B)
-                              : (_isSuccess ? const Color(0xFF064E3B) : const Color(0xFF450A0A)),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: _isLoading
-                                ? const Color(0xFF3B82F6)
-                                : (_isSuccess ? const Color(0xFF059669) : const Color(0xFFDC2626)),
-                            width: 1.2,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            if (_isLoading)
-                              const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  color: Color(0xFF38BDF8),
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            else
-                              Icon(
-                                _isSuccess ? Icons.check_circle_rounded : Icons.error_outline_rounded,
-                                color: _isSuccess ? const Color(0xFF34D399) : const Color(0xFFF87171),
-                                size: 20,
-                              ),
-                            const SizedBox(width: 10),
-                            Flexible(
-                              child: Text(
-                                _statusMessage!,
-                                style: TextStyle(
-                                  color: _isLoading
-                                      ? const Color(0xFF38BDF8)
-                                      : (_isSuccess ? const Color(0xFF34D399) : const Color(0xFFF87171)),
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                                textAlign: TextAlign.center,
-                              ),
-                            ),
+                            Icon(Icons.my_location, size: 14, color: Color(0xFF10B981)),
+                            SizedBox(width: 4),
+                            Text('Refresh GPS', style: TextStyle(color: Color(0xFF10B981), fontSize: 12, fontWeight: FontWeight.bold)),
                           ],
                         ),
                       ),
                     ],
-
-                    if (_recentLogs.isNotEmpty) ...[
-                      const SizedBox(height: 24),
-                      const Row(
-                        children: [
-                          Icon(Icons.history_rounded, color: Color(0xFF38BDF8), size: 18),
-                          SizedBox(width: 8),
-                          Text(
-                            'Recent On-Screen Activity Logs',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 15,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ],
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    value: _sites.any((s) => s['site_name'] == _selectedSite) ? _selectedSite : null,
+                    isExpanded: true,
+                    dropdownColor: const Color(0xFF0F172A),
+                    decoration: InputDecoration(
+                      labelText: 'Assigned Project Site',
+                      prefixIcon: const Icon(Icons.location_on, color: Color(0xFFE11D48)),
+                      filled: true,
+                      fillColor: const Color(0xFF0F172A),
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                    items: _sites.map((site) {
+                      final name = site['site_name'].toString();
+                      return DropdownMenuItem<String>(
+                        value: name,
+                        child: Text(name, overflow: TextOverflow.ellipsis),
+                      );
+                    }).toList(),
+                    onChanged: (val) {
+                      setState(() => _selectedSite = val);
+                      _recalculateSiteDistance();
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    _gpsStatusText,
+                    style: const TextStyle(color: Colors.white70, fontSize: 12),
+                  ),
+                  if (_distanceStatusText.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      _distanceStatusText,
+                      style: TextStyle(
+                        color: _isWithinGeofence ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
                       ),
-                      const SizedBox(height: 10),
-                      ListView.separated(
-                        shrinkWrap: true,
-                        physics: const NeverScrollableScrollPhysics(),
-                        itemCount: _recentLogs.length,
-                        separatorBuilder: (context, index) => const SizedBox(height: 10),
-                        itemBuilder: (context, index) {
-                          final log = _recentLogs[index];
-                          final bool isTimeIn = log['action_type'] == 'Time In';
-                          final Uint8List? photoBytes = log['photo_bytes'];
-                          final String actualAddress = (log['actual_address'] ?? '').toString();
-
-                          return InkWell(
-                            onTap: () => _showValidLogReceiptPopup(log),
-                            borderRadius: BorderRadius.circular(14),
-                            child: Container(
-                              padding: const EdgeInsets.all(14),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF131B2E),
-                                borderRadius: BorderRadius.circular(14),
-                                border: Border.all(
-                                  color: isTimeIn ? const Color(0xFF2563EB) : const Color(0xFFDC2626),
-                                  width: 1,
-                                ),
-                              ),
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  if (photoBytes != null)
-                                    ClipRRect(
-                                      borderRadius: BorderRadius.circular(8),
-                                      child: Image.memory(
-                                        photoBytes,
-                                        width: 54,
-                                        height: 54,
-                                        fit: BoxFit.cover,
-                                      ),
-                                    )
-                                  else
-                                    Container(
-                                      width: 54,
-                                      height: 54,
-                                      decoration: BoxDecoration(
-                                        color: const Color(0xFF182238),
-                                        borderRadius: BorderRadius.circular(8),
-                                      ),
-                                      child: const Icon(Icons.person, color: Color(0xFF94A3B8)),
-                                    ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Row(
-                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                          children: [
-                                            Expanded(
-                                              child: Text(
-                                                log['employee_id'] ?? '',
-                                                style: const TextStyle(
-                                                  color: Colors.white,
-                                                  fontWeight: FontWeight.bold,
-                                                  fontSize: 14,
-                                                ),
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
-                                            ),
-                                            Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                              decoration: BoxDecoration(
-                                                color: isTimeIn
-                                                    ? const Color(0xFF2563EB).withOpacity(0.2)
-                                                    : const Color(0xFFDC2626).withOpacity(0.2),
-                                                borderRadius: BorderRadius.circular(6),
-                                              ),
-                                              child: Text(
-                                                (log['action_type'] ?? '').toString().toUpperCase(),
-                                                style: TextStyle(
-                                                  color: isTimeIn
-                                                      ? const Color(0xFF60A5FA)
-                                                      : const Color(0xFFF87171),
-                                                  fontSize: 10,
-                                                  fontWeight: FontWeight.bold,
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 4),
-                                        Text(
-                                          '📍 ${actualAddress.isNotEmpty ? actualAddress : log['site_name']} • ${log['is_overtime'] == true ? 'OVERTIME' : 'REGULAR'}',
-                                          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                        const SizedBox(height: 2),
-                                        Text(
-                                          _formatTimestamp(log['timestamp'] as DateTime),
-                                          style: const TextStyle(color: Color(0xFF64748B), fontSize: 11),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ],
+                    ),
                   ],
+                  const SizedBox(height: 8),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Overtime (OT) Shift', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+                    subtitle: const Text('Enable only when logging official Overtime', style: TextStyle(fontSize: 11, color: Colors.white54)),
+                    activeColor: const Color(0xFFE11D48),
+                    value: _isOvertime,
+                    onChanged: (val) => setState(() => _isOvertime = val),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 14),
+
+            // SELFIE CAPTURE CARD
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFF1E293B),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'LIVE VERIFICATION PHOTO',
+                    style: TextStyle(color: Color(0xFF38BDF8), fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 0.8),
+                  ),
+                  const SizedBox(height: 10),
+                  if (_capturedPhoto != null)
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: Image.file(
+                        _capturedPhoto!,
+                        height: 210,
+                        fit: BoxFit.cover,
+                      ),
+                    )
+                  else
+                    Container(
+                      height: 130,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0F172A),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.white12),
+                      ),
+                      child: const Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(Icons.camera_alt_outlined, size: 38, color: Colors.white38),
+                          SizedBox(height: 6),
+                          Text('No selfie captured yet', style: TextStyle(color: Colors.white54, fontSize: 12)),
+                        ],
+                      ),
+                    ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed: isBusy ? null : _captureSelfie,
+                    icon: const Icon(Icons.camera_front, color: Color(0xFF38BDF8)),
+                    label: Text(
+                      _capturedPhoto == null ? 'Take Selfie Photo' : 'Retake Selfie Photo',
+                      style: const TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: Color(0xFF38BDF8)),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 16),
+
+            // TIME IN / TIME OUT ACTION BUTTONS
+            Row(
+              children: [
+                Expanded(
+                  child: ElevatedButton.icon(
+                    onPressed: isBusy ? null : () => _submitAttendance('Time In'),
+                    icon: _isSubmitting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                          )
+                        : const Icon(Icons.login, color: Colors.white),
+                    label: const Text(
+                      'TIME IN',
+                      style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w900),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF10B981),
+                      padding: const EdgeInsets.symmetric(vertical: 15),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    ),
+                  ),
                 ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: ElevatedButton.icon(
+                    onPressed: isBusy ? null : () => _submitAttendance('Time Out'),
+                    icon: _isSubmitting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                          )
+                        : const Icon(Icons.logout, color: Colors.white),
+                    label: const Text(
+                      'TIME OUT',
+                      style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w900),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFFE11D48),
+                      padding: const EdgeInsets.symmetric(vertical: 15),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+
+            const SizedBox(height: 12),
+
+            // FILE LEAVE ATTACHMENT BUTTON (SL / VL / EL / BL)
+            OutlinedButton.icon(
+              onPressed: isBusy ? null : _showLeaveAttachmentModal,
+              icon: const Icon(Icons.assignment_turned_in_outlined, color: Color(0xFFF59E0B)),
+              label: const Text(
+                'Attach Signed Leave Form (SL / VL / EL / BL)',
+                style: TextStyle(color: Color(0xFFF59E0B), fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              style: OutlinedButton.styleFrom(
+                side: const BorderSide(color: Color(0xFFF59E0B), width: 1.4),
+                backgroundColor: const Color(0xFF1E293B),
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
               ),
             ),
-          ),
+
+            const SizedBox(height: 24),
+          ],
         ),
-      ),
-    );
-  }
-}
-
-class _ScrollingMarqueeText extends StatefulWidget {
-  final String text;
-  const _ScrollingMarqueeText({required this.text});
-
-  @override
-  State<_ScrollingMarqueeText> createState() => _ScrollingMarqueeTextState();
-}
-
-class _ScrollingMarqueeTextState extends State<_ScrollingMarqueeText> {
-  final ScrollController _scrollController = ScrollController();
-  Timer? _scrollTimer;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _startScrolling();
-    });
-  }
-
-  void _startScrolling() {
-    _scrollTimer = Timer.periodic(const Duration(milliseconds: 35), (_) {
-      if (!_scrollController.hasClients) return;
-      final maxScroll = _scrollController.position.maxScrollExtent;
-      final currentScroll = _scrollController.offset;
-      if (currentScroll >= maxScroll) {
-        _scrollController.jumpTo(0);
-      } else {
-        _scrollController.jumpTo(currentScroll + 1.2);
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _scrollTimer?.cancel();
-    _scrollController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return ClipRect(
-      child: ListView(
-        controller: _scrollController,
-        scrollDirection: Axis.horizontal,
-        physics: const NeverScrollableScrollPhysics(),
-        children: [
-          const SizedBox(width: 220),
-          Center(
-            child: Text(
-              '★  ${widget.text}  ★',
-              style: const TextStyle(
-                color: Color(0xFF38BDF8),
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 0.4,
-              ),
-            ),
-          ),
-          const SizedBox(width: 240),
-        ],
       ),
     );
   }
